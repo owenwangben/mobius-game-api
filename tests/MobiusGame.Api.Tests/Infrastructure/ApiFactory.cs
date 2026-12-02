@@ -1,0 +1,79 @@
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using MobiusGame.Api.Models;
+using MobiusGame.Api.Upstream;
+
+namespace MobiusGame.Api.Tests.Infrastructure;
+
+/// <summary>
+/// 建立接到測試資料庫的 API。每個實例用不同的「今天」，
+/// 讓每日額度、全站預算這些以日期為鍵的資料彼此隔離，測試互不干擾。
+/// </summary>
+public sealed class ApiFactory : IDisposable
+{
+    private static int _dayOffset;
+
+    private readonly WebApplicationFactory<Program> _factory;
+
+    public ApiFactory(PostgresFixture db, ILlmClient llm, IDictionary<string, string?>? settings = null)
+    {
+        Today = new DateTimeOffset(2030, 1, 1, 12, 0, 0, TimeSpan.Zero).AddDays(Interlocked.Increment(ref _dayOffset));
+        var clock = new FixedTimeProvider(Today);
+
+        _factory = new WebApplicationFactory<Program>().WithWebHostBuilder(b =>
+        {
+            b.UseSetting("ConnectionStrings:Default", db.ConnectionString);
+            b.UseSetting("Registration:IpHashSalt", "integration-test-salt");
+            b.UseSetting("Registration:MaxDevicesPerIpPerHour", "1000");
+            foreach (var (k, v) in settings ?? new Dictionary<string, string?>())
+            {
+                b.UseSetting(k, v);
+            }
+
+            b.ConfigureTestServices(s =>
+            {
+                s.AddSingleton(llm);
+                s.AddSingleton<TimeProvider>(clock);
+            });
+        });
+    }
+
+    public DateTimeOffset Today { get; }
+
+    public DateOnly TodayDate => DateOnly.FromDateTime(Today.UtcDateTime);
+
+    public HttpClient CreateClient() => _factory.CreateClient();
+
+    /// <summary>註冊一台新裝置，回傳已帶好 token 的 client。</summary>
+    public async Task<(HttpClient Client, string DeviceId)> CreateDeviceClientAsync()
+    {
+        var client = _factory.CreateClient();
+        var res = await client.PostAsync("/api/Auth/RegisterDevice", null);
+        res.EnsureSuccessStatusCode();
+        var rs = (await res.Content.ReadFromJsonAsync<RegisterDeviceRs>())!;
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", rs.Token);
+        return (client, rs.DeviceId);
+    }
+
+    public void Dispose() => _factory.Dispose();
+
+    private sealed class FixedTimeProvider(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now;
+    }
+}
+
+public static class HttpClientExtensions
+{
+    /// <summary>送出帶 Idempotency-Key 的 POST；key 不給就產生新的。</summary>
+    public static Task<HttpResponseMessage> PostIdempotentAsync<T>(this HttpClient client, string url, T body, string? key = null)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = JsonContent.Create(body) };
+        request.Headers.Add("Idempotency-Key", key ?? Guid.NewGuid().ToString());
+        return client.SendAsync(request);
+    }
+}

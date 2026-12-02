@@ -9,6 +9,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Data\Migrations\*.sql" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- 9.x 對應 EF Core 9（M2 會加入 Npgsql.EntityFrameworkCore.PostgreSQL 9.x） -->
     <PackageReference Include="Npgsql" Version="9.0.5" />
   </ItemGroup>

@@ -25,7 +25,7 @@ public class LlmClientTests
     {
         var handler = new StubHandler(HttpStatusCode.OK, """{"content":[{"type":"text","text":"答案"}]}""");
 
-        var text = await Client(handler).CompleteAsync(SamplePrompt, CancellationToken.None);
+        var text = (await Client(handler).CompleteAsync(SamplePrompt, CancellationToken.None)).Text;
 
         Assert.Equal("答案", text);
         var req = handler.LastRequest!;
@@ -41,12 +41,24 @@ public class LlmClientTests
     {
         var handler = new StubHandler(HttpStatusCode.OK, """{"choices":[{"message":{"content":"答案"}}]}""");
 
-        var text = await Client(handler, "openai").CompleteAsync(SamplePrompt, CancellationToken.None);
+        var text = (await Client(handler, "openai").CompleteAsync(SamplePrompt, CancellationToken.None)).Text;
 
         Assert.Equal("答案", text);
         Assert.Equal("Bearer secret-key", handler.LastRequest!.Headers.Authorization!.ToString());
         using var body = JsonDocument.Parse(handler.LastBody!);
         Assert.Equal("system", body.RootElement.GetProperty("messages")[0].GetProperty("role").GetString());
+    }
+
+    [Theory]
+    [InlineData("anthropic", """{"content":[{"type":"text","text":"a"}],"usage":{"input_tokens":120,"output_tokens":40}}""", 120, 40)]
+    [InlineData("openai", """{"choices":[{"message":{"content":"a"}}],"usage":{"prompt_tokens":120,"completion_tokens":40}}""", 120, 40)]
+    [InlineData("anthropic", """{"content":[{"type":"text","text":"a"}]}""", null, null)]
+    public async Task Usage_is_read_from_both_formats(string format, string body, int? input, int? output)
+    {
+        var completion = await Client(new StubHandler(HttpStatusCode.OK, body), format).CompleteAsync(SamplePrompt, CancellationToken.None);
+
+        Assert.Equal(input, completion.InputTokens);
+        Assert.Equal(output, completion.OutputTokens);
     }
 
     [Fact]
@@ -99,3 +111,4 @@ public class LlmClientTests
         }
     }
 }
+

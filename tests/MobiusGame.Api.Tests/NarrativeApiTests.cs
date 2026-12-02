@@ -1,51 +1,44 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Mvc.Testing;
-using Microsoft.AspNetCore.TestHost;
-using Microsoft.Extensions.DependencyInjection;
 using MobiusGame.Api.Models;
-using MobiusGame.Api.Narrative;
+using MobiusGame.Api.Tests.Infrastructure;
 using MobiusGame.Api.Upstream;
 
 namespace MobiusGame.Api.Tests;
 
 /// <summary>
-/// 整合測試：跑完整的 ASP.NET Core 管線（路由、模型驗證、錯誤格式），上游 AI 用假的取代。
+/// 整合測試：跑完整的 ASP.NET Core 管線（驗證、路由、模型驗證、錯誤格式）與真的資料庫，上游 AI 用假的取代。
 /// </summary>
-public class NarrativeApiTests
+[Collection(DbCollection.Name)]
+public class NarrativeApiTests(PostgresFixture db)
 {
-    private static HttpClient CreateClient(ILlmClient llm)
-    {
-        var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(b =>
-        {
-            // M1 的 API 不連資料庫；給一個格式正確的連線字串讓程式能啟動
-            b.UseSetting("ConnectionStrings:Default", "Host=localhost;Database=unused;Username=x;Password=x");
-            b.ConfigureTestServices(s => s.AddSingleton(llm));
-        });
-        return factory.CreateClient();
-    }
+    private const string NpcUrl = "/api/Narrative/NpcTalk";
+    private const string InvestigateUrl = "/api/Narrative/Investigate";
 
     [Fact]
-    public async Task NpcTalk_returns_validated_reply()
+    public async Task NpcTalk_returns_validated_reply_with_remaining_quota()
     {
-        var client = CreateClient(new StubLlm("""{"text":"我在巡邏。","cited_facts":["F_A"],"intents":[]}"""));
+        using var api = new ApiFactory(db, new StubLlm("""{"text":"我在巡邏。","cited_facts":["F_A"],"intents":[]}"""));
+        var (client, _) = await api.CreateDeviceClientAsync();
 
-        var res = await client.PostAsJsonAsync("/api/Narrative/NpcTalk", TestData.NpcRq("F_A"));
+        var res = await client.PostIdempotentAsync(NpcUrl, TestData.NpcRq("F_A"));
 
         Assert.Equal(HttpStatusCode.OK, res.StatusCode);
         var rs = await res.Content.ReadFromJsonAsync<NpcTalkRs>();
         Assert.Equal("我在巡邏。", rs!.Text);
         Assert.Equal(["F_A"], rs.CitedFacts);
+        Assert.Equal(29, rs.Quota.RemainingToday);
     }
 
     [Fact]
     public async Task NpcTalk_response_has_no_intents_field()
     {
-        var client = CreateClient(new StubLlm("""{"text":"我在巡邏。","cited_facts":[],"intents":[]}"""));
+        using var api = new ApiFactory(db, new StubLlm("""{"text":"我在巡邏。","cited_facts":[],"intents":[]}"""));
+        var (client, _) = await api.CreateDeviceClientAsync();
 
-        var json = await (await client.PostAsJsonAsync("/api/Narrative/NpcTalk", TestData.NpcRq())).Content.ReadAsStringAsync();
+        var json = await (await client.PostIdempotentAsync(NpcUrl, TestData.NpcRq())).Content.ReadAsStringAsync();
 
         Assert.False(JsonDocument.Parse(json).RootElement.TryGetProperty("intents", out _));
     }
@@ -53,9 +46,10 @@ public class NarrativeApiTests
     [Fact]
     public async Task NpcTalk_rejects_reply_citing_fact_not_allowed_with_502()
     {
-        var client = CreateClient(new StubLlm("""{"text":"我知道一切。","cited_facts":["F_SECRET"]}"""));
+        using var api = new ApiFactory(db, new StubLlm("""{"text":"我知道一切。","cited_facts":["F_SECRET"]}"""));
+        var (client, _) = await api.CreateDeviceClientAsync();
 
-        var res = await client.PostAsJsonAsync("/api/Narrative/NpcTalk", TestData.NpcRq("F_A"));
+        var res = await client.PostIdempotentAsync(NpcUrl, TestData.NpcRq("F_A"));
 
         Assert.Equal(HttpStatusCode.BadGateway, res.StatusCode);
         using var problem = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
@@ -65,9 +59,10 @@ public class NarrativeApiTests
     [Fact]
     public async Task Upstream_failure_returns_502()
     {
-        var client = CreateClient(new StubLlm(new UpstreamException("upstream HTTP 500")));
+        using var api = new ApiFactory(db, new StubLlm(new UpstreamException("upstream HTTP 500")));
+        var (client, _) = await api.CreateDeviceClientAsync();
 
-        var res = await client.PostAsJsonAsync("/api/Narrative/Investigate", TestData.InvestigateRq());
+        var res = await client.PostIdempotentAsync(InvestigateUrl, TestData.InvestigateRq());
 
         Assert.Equal(HttpStatusCode.BadGateway, res.StatusCode);
     }
@@ -75,9 +70,10 @@ public class NarrativeApiTests
     [Fact]
     public async Task Investigate_returns_intents()
     {
-        var client = CreateClient(new StubLlm("""{"text":"","cited_facts":[],"intents":[{"type":"locate","target":"ledger"}]}"""));
+        using var api = new ApiFactory(db, new StubLlm("""{"text":"","cited_facts":[],"intents":[{"type":"locate","target":"ledger"}]}"""));
+        var (client, _) = await api.CreateDeviceClientAsync();
 
-        var res = await client.PostAsJsonAsync("/api/Narrative/Investigate", TestData.InvestigateRq());
+        var res = await client.PostIdempotentAsync(InvestigateUrl, TestData.InvestigateRq());
 
         Assert.Equal(HttpStatusCode.OK, res.StatusCode);
         var rs = await res.Content.ReadFromJsonAsync<InvestigateRs>();
@@ -91,9 +87,12 @@ public class NarrativeApiTests
     public async Task Invalid_request_returns_400_without_calling_upstream(string body)
     {
         var llm = new StubLlm("{}");
-        var client = CreateClient(llm);
+        using var api = new ApiFactory(db, llm);
+        var (client, _) = await api.CreateDeviceClientAsync();
 
-        var res = await client.PostAsync("/api/Narrative/NpcTalk", new StringContent(body, System.Text.Encoding.UTF8, "application/json"));
+        var request = new HttpRequestMessage(HttpMethod.Post, NpcUrl) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        request.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString());
+        var res = await client.SendAsync(request);
 
         Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
         Assert.Equal(0, llm.Calls);
@@ -109,9 +108,10 @@ public class NarrativeApiTests
             Npc = rq.Npc,
             AllowedClaims = rq.AllowedClaims,
         };
-        var client = CreateClient(new StubLlm("{}"));
+        using var api = new ApiFactory(db, new StubLlm("{}"));
+        var (client, _) = await api.CreateDeviceClientAsync();
 
-        var res = await client.PostAsJsonAsync("/api/Narrative/NpcTalk", tooLong);
+        var res = await client.PostIdempotentAsync(NpcUrl, tooLong);
 
         Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
     }
@@ -119,28 +119,11 @@ public class NarrativeApiTests
     [Fact]
     public async Task Get_is_not_allowed_on_business_api()
     {
-        var client = CreateClient(new StubLlm("{}"));
+        using var api = new ApiFactory(db, new StubLlm("{}"));
+        var (client, _) = await api.CreateDeviceClientAsync();
 
-        var res = await client.GetAsync("/api/Narrative/NpcTalk");
+        var res = await client.GetAsync(NpcUrl);
 
         Assert.Equal(HttpStatusCode.MethodNotAllowed, res.StatusCode);
-    }
-
-    private sealed class StubLlm : ILlmClient
-    {
-        private readonly string? _reply;
-        private readonly UpstreamException? _error;
-
-        public StubLlm(string reply) => _reply = reply;
-
-        public StubLlm(UpstreamException error) => _error = error;
-
-        public int Calls { get; private set; }
-
-        public Task<string> CompleteAsync(Prompt prompt, CancellationToken cancellationToken)
-        {
-            Calls++;
-            return _error is not null ? Task.FromException<string>(_error) : Task.FromResult(_reply!);
-        }
     }
 }

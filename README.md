@@ -2,38 +2,97 @@
 
 Mobius 遊戲的 LLM 後端代理：遊戲只呼叫這支 API，AI 金鑰只存在伺服器端。
 
-> 目前進度：M1（轉送）。NPC 對話與自由調查兩支 API 可用，提示詞在伺服器組、AI 回覆在伺服器驗證。
-> 尚未做：裝置 token、每日額度（M2）。
+> 目前進度：M2（身分與額度）。裝置註冊、token 驗證、每日額度、全站預算、冪等都已完成。
+> 尚未做：稽核 log 與熔斷（M3）。
 
 ## 架構
 
 ```
 遊戲 ──▶ mobius-api ──▶ 上游 AI（預設 fake-llm；可換成 Anthropic / OpenAI 格式的服務）
               │
-              └──▶ PostgreSQL（M2 起存裝置、額度、稽核 log）
+              └──▶ PostgreSQL（裝置、每日額度、全站預算、冪等紀錄）
 ```
 
-一次對話的流程：驗證請求 → 在伺服器組提示詞 → 呼叫 AI → 解析回覆 → 驗證回覆（只能引用允許的事實、NPC 不能帶動作）→ 回傳。
-任何一步失敗都回 502；遊戲收到非 200 會自動改用離線對話。
+一次對話的流程：
+
+1. 驗證裝置 token、檢查請求格式
+2. 冪等檢查：同一個 `Idempotency-Key` 已經完成就直接回傳上次的結果
+3. **圈存**：預扣裝置 1 次、全站預算「最大可能費用」
+4. 在伺服器組提示詞 → 呼叫 AI
+5. 解析並驗證 AI 回覆（只能引用允許的事實、NPC 不能帶動作）
+6. **結算**：依 AI 回報的實際 token 數計費，圈存轉成實際使用
+
+任何一步失敗都會解除圈存並回傳錯誤；遊戲收到非 200 會自動改用離線對話。
+
+## 設計重點
+
+### 圈存 → 結算
+
+呼叫 AI 前不知道實際會花多少，所以比照銀行圈存：先用最大可能費用預扣，拿到實際用量後再結算，多扣的退回。
+
+圈存用「帶條件的單句 UPDATE」，檢查與扣減在同一句 SQL，不需要先 SELECT 再 UPDATE：
+
+```sql
+UPDATE device_quota_daily SET reserved = reserved + 1
+ WHERE device_id = @d AND quota_date = @t AND used + reserved + 1 <= call_limit
+RETURNING call_limit - used - reserved;   -- 沒有回傳任何列 = 額度不足
+```
+
+資料表另外加了 `CHECK (used + reserved <= call_limit)`，就算程式有錯，資料庫也不允許超用。
+
+| 結果 | 裝置次數 | 全站費用 |
+|---|---|---|
+| 成功 | 扣 1 次 | 記實際費用 |
+| AI 有回覆但不合規則 | 不扣（玩家沒拿到答案） | 記實際費用（費用已經發生） |
+| 上游失敗（逾時、500） | 不扣 | 不記 |
+| 請求被取消、未預期例外 | 不扣 | 不記 |
+
+整合測試 `Concurrent_requests_never_exceed_device_quota`：額度 3 次時同時送 10 個請求，剛好 3 個成功、7 個回 429，資料庫的已用次數是 3、圈存是 0。
+
+### 冪等
+
+遊戲每次提問產生一個 `Idempotency-Key`，網路逾時重送時帶同一個 key：
+
+| 情況 | 回應 |
+|---|---|
+| 第一次 | 正常執行；成功就記下回應 |
+| 同一個 key 重送，前一次已成功 | 直接回傳記下的回應（header `Idempotent-Replayed: true`），不再呼叫 AI、不再扣額度 |
+| 同一個 key 重送，前一次還在處理 | 409 |
+| 同一個 key 但請求內容不同 | 422 |
+| 前一次失敗 | key 已釋放，可以用同一個 key 重試 |
+
+key 以「裝置＋key」為單位，不同裝置的 key 互不影響。
+
+### 裝置 token
+
+- 註冊時產生 32 bytes 隨機 token，只回傳這一次；資料庫只存 SHA-256。
+- 同一個 IP 每小時最多註冊 N 台（預設 5）；用 PostgreSQL advisory lock 讓同一個 IP 的註冊排隊，併發註冊也不會超過上限。
+- IP 只存「加鹽雜湊」，不存原始 IP。
 
 ## API
 
 路由比照 `api/[controller]/[action]`，業務 API 一律 `POST`。
 
-| 路由 | 用途 |
-|---|---|
-| `POST api/Narrative/NpcTalk` | 跟 NPC 對話 |
-| `POST api/Narrative/Investigate` | 自由調查（把玩家的話轉成最多一個遊戲動作） |
-| `GET /health` | 健康檢查（含資料庫連線） |
+| 路由 | 驗證 | 用途 |
+|---|---|---|
+| `POST api/Auth/RegisterDevice` | 不需要 | 註冊裝置、取得 token |
+| `POST api/Narrative/NpcTalk` | `Authorization: Bearer mbx_...`＋`Idempotency-Key` | 跟 NPC 對話 |
+| `POST api/Narrative/Investigate` | 同上 | 自由調查（把玩家的話轉成最多一個遊戲動作） |
+| `GET /health` | 不需要 | 健康檢查（含資料庫連線） |
 
 | 狀態碼 | 情況 |
 |---|---|
-| 200 | 成功 |
-| 400 | 欄位缺少或格式錯誤、玩家輸入超過 200 字 |
+| 200 | 成功；回應的 `quota.remainingToday` 是這台裝置今天還剩幾次 |
+| 400 | 欄位缺少或格式錯誤、玩家輸入超過 200 字、缺少 `Idempotency-Key` |
+| 401 | 沒有 token、token 無效、裝置被封鎖 |
+| 409 | 同一個 `Idempotency-Key` 的請求還在處理中 |
 | 413 | body 超過 16 KB |
+| 422 | 同一個 `Idempotency-Key` 用在不同的請求內容 |
+| 429 | 裝置今天的額度用完（`Retry-After` 是距離下一個 UTC 午夜的秒數）；或同一個 IP 註冊太多台 |
 | 502 | 上游失敗（HTTP 錯誤、逾時、連不上）或 AI 回覆不合規則；`detail` 寫原因 |
+| 503 | 全站今天的 AI 預算用完 |
 
-範例請求見 [`src/MobiusGame.Api/MobiusGame.Api.http`](src/MobiusGame.Api/MobiusGame.Api.http)。
+「每日」以 UTC 日期計算（台灣時間早上 8 點換日）。範例請求見 [`src/MobiusGame.Api/MobiusGame.Api.http`](src/MobiusGame.Api/MobiusGame.Api.http)。
 
 ## 需求
 
@@ -43,9 +102,11 @@ Mobius 遊戲的 LLM 後端代理：遊戲只呼叫這支 API，AI 金鑰只存�
 ## 用 Docker 執行（整套）
 
 ```powershell
-Copy-Item .env.example .env   # 再把 POSTGRES_PASSWORD 改成自己的值
+Copy-Item .env.example .env   # 再把 POSTGRES_PASSWORD、IP_HASH_SALT 改成自己的值
 docker compose up -d --build
 ```
+
+API 啟動時會自動套用資料庫 migration（`src/MobiusGame.Api/Data/Migrations/*.sql`）。
 
 | 容器 | 本機 port | 說明 |
 |---|---|---|
@@ -57,7 +118,7 @@ docker compose up -d --build
 
 ```powershell
 Invoke-RestMethod http://localhost:8080/health          # 回傳 Healthy
-docker exec -it mobius-db psql -U postgres -d mobius -c "select 1"
+docker exec -it mobius-db psql -U postgres -d mobius -c "select * from device_quota_daily"
 ```
 
 停止（資料保留在 volume `mobius-db-data`）：
@@ -66,9 +127,21 @@ docker exec -it mobius-db psql -U postgres -d mobius -c "select 1"
 docker compose down
 ```
 
+## 設定
+
+| 設定（`.env`） | 預設 | 說明 |
+|---|---|---|
+| `POSTGRES_PASSWORD` | （必填） | 資料庫密碼 |
+| `IP_HASH_SALT` | （必填，至少 16 字元） | IP 雜湊的鹽 |
+| `QUOTA_DEVICE_DAILY_CALLS` | 30 | 每台裝置每天可呼叫次數 |
+| `QUOTA_BUDGET_DAILY_USD` | 1.00 | 全站每天 AI 費用上限（美元） |
+| `UPSTREAM_*` | fake-llm | 上游 AI 服務，見下方 |
+
+token 單價在 `appsettings.json` 的 `Pricing`（每百萬 token 的美元）。**預設值只是示範**，接真的 AI 服務前要依供應商公告的價格設定。
+
 ## 假的 AI 服務（fake-llm）
 
-在玩家輸入裡加上 `[fake:情境]` 就能切換回覆，例如 `"你在哪？[fake:badfact]"`。
+在玩家輸入裡加上 `[fake:情境]` 就能切換回覆，例如 `"你在哪？[fake:badfact]"`。fake-llm 每次回報 120 input／40 output tokens。
 
 | 情境 | 回覆 | 代理應回 |
 |---|---|---|
@@ -99,16 +172,27 @@ dotnet user-secrets --project src/MobiusGame.Api set "ConnectionStrings:Default"
 dotnet run --project src/MobiusGame.Api
 ```
 
-瀏覽 `http://localhost:5080/health`。`appsettings.json` 預設的上游是 `http://localhost:8081/v1/messages`（fake-llm）。
+瀏覽 `http://localhost:5080/health`。Development 環境的 IP 雜湊鹽在 `appsettings.Development.json`；上游預設是 `http://localhost:8081/v1/messages`（fake-llm）。
 
 ## 測試
 
 ```powershell
-dotnet test
+dotnet test   # 需要 Docker：整合測試會用 Testcontainers 啟動一個 PostgreSQL 容器
 ```
 
-- 單元測試：提示詞組裝、回覆解析、回覆驗證、上游呼叫（Anthropic／OpenAI 格式、逾時、錯誤）。
-- 整合測試：用 `WebApplicationFactory` 跑完整管線（路由、模型驗證、錯誤格式），上游 AI 用假的取代。
+| 類別 | 內容 |
+|---|---|
+| 單元測試 | 提示詞組裝、回覆解析、回覆驗證、上游呼叫（兩種格式、用量、逾時、錯誤） |
+| 整合測試（真的 PostgreSQL） | 註冊與 token、額度併發、圈存結算的每種結果、全站預算、冪等（重送、處理中、內容不同、失敗釋放） |
+
+整合測試每個案例使用不同的「今天」，每日額度與預算的資料彼此隔離。
+
+## 已知限制
+
+- 程式在圈存後、結算前當掉，`reserved` 會留著，直到隔天換日；之後的 M3 會補上清理機制。
+- 冪等紀錄目前不會自動清除。
+- 同一個 IP 的註冊上限依賴 `RemoteIpAddress`；部署在反向代理後面時，需要設定 forwarded headers（M5）。
+- 輸入 token 數在呼叫前用「字元數」估計上限；實際用量若略高於估計值，當筆仍會照實際費用記帳。
 
 ## 來源說明
 

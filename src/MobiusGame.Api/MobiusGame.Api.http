@@ -5,8 +5,21 @@
 ### 健康檢查
 GET {{host}}/health
 
+### 1. 註冊裝置（先執行這一筆，後面的請求會自動帶上 token）
+# @name register
+POST {{host}}/api/Auth/RegisterDevice
+Content-Type: application/json
+
+{}
+
+###
+@token = {{register.response.body.$.token}}
+
 ### NPC 對話（正常）→ 200
+### Idempotency-Key 每次提問換一個；同一個 key 重送會拿到同一份結果，且不再扣額度
 POST {{host}}/api/Narrative/NpcTalk
+Authorization: Bearer {{token}}
+Idempotency-Key: {{$guid}}
 Content-Type: application/json
 
 {
@@ -18,8 +31,25 @@ Content-Type: application/json
   "secondsRemaining": 142
 }
 
+### 冪等：固定 key，連續執行兩次 → 第二次回應 header 有 Idempotent-Replayed: true
+POST {{host}}/api/Narrative/NpcTalk
+Authorization: Bearer {{token}}
+Idempotency-Key: demo-fixed-key
+Content-Type: application/json
+
+{
+  "playerSays": "你好",
+  "npc": { "id": "guard", "name": "吳警衛", "role": "夜班警衛", "background": "", "personality": [] },
+  "allowedClaims": [
+    { "factId": "F_GUARD_ROUTE", "stance": "truth", "say": "我在巡邏。", "alreadySaid": false }
+  ],
+  "secondsRemaining": 142
+}
+
 ### NPC 對話：AI 引用不允許的事實 → 502
 POST {{host}}/api/Narrative/NpcTalk
+Authorization: Bearer {{token}}
+Idempotency-Key: {{$guid}}
 Content-Type: application/json
 
 {
@@ -31,42 +61,31 @@ Content-Type: application/json
   "secondsRemaining": 142
 }
 
-### NPC 對話：AI 回覆被 ```json 包起來 → 仍可解析，200
+### 沒帶 token → 401
 POST {{host}}/api/Narrative/NpcTalk
+Idempotency-Key: {{$guid}}
 Content-Type: application/json
 
-{
-  "playerSays": "你好[fake:fenced]",
-  "npc": { "id": "guard", "name": "吳警衛", "role": "夜班警衛", "background": "", "personality": [] },
-  "allowedClaims": [
-    { "factId": "F_GUARD_ROUTE", "stance": "truth", "say": "我在巡邏。", "alreadySaid": false }
-  ],
-  "secondsRemaining": 142
-}
-
-### NPC 對話：缺少必要欄位 → 400
-POST {{host}}/api/Narrative/NpcTalk
-Content-Type: application/json
-
-{
-  "playerSays": "",
-  "allowedClaims": []
-}
+{}
 
 ### 自由調查：問位置 → 200，intents 有 locate
 POST {{host}}/api/Narrative/Investigate
+Authorization: Bearer {{token}}
+Idempotency-Key: {{$guid}}
 Content-Type: application/json
 
 {
   "playerSays": "帳本在哪？",
   "zone": "office",
   "nearby": [ { "id": "ledger", "label": "帳本", "available": true } ],
-  "discovered": [],
+  "discovered": [ { "id": "ledger", "name": "帳本", "factIds": ["F_LEDGER_EDITED"] } ],
   "secondsRemaining": 120
 }
 
-### 自由調查：上游錯誤 → 502
+### 自由調查：上游錯誤 → 502（不扣額度）
 POST {{host}}/api/Narrative/Investigate
+Authorization: Bearer {{token}}
+Idempotency-Key: {{$guid}}
 Content-Type: application/json
 
 {

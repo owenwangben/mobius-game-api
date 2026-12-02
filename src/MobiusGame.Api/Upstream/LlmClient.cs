@@ -14,7 +14,7 @@ public sealed class LlmClient(HttpClient http, IOptions<LlmOptions> options, ILo
 {
     private readonly LlmOptions _opt = options.Value;
 
-    public async Task<string> CompleteAsync(Prompt prompt, CancellationToken cancellationToken)
+    public async Task<LlmCompletion> CompleteAsync(Prompt prompt, CancellationToken cancellationToken)
     {
         using var request = BuildRequest(prompt);
 
@@ -53,9 +53,23 @@ public sealed class LlmClient(HttpClient http, IOptions<LlmOptions> options, ILo
                 throw new UpstreamException("upstream returned non-JSON body", ex);
             }
 
-            return ExtractText(body) ?? throw new UpstreamException("upstream reply has no text content");
+            var text = ExtractText(body) ?? throw new UpstreamException("upstream reply has no text content");
+            var (input, output) = ExtractUsage(body);
+            return new LlmCompletion(text, input, output);
         }
     }
+
+    private (int? Input, int? Output) ExtractUsage(JsonNode? body)
+    {
+        var usage = body?["usage"];
+        // Anthropic：input_tokens / output_tokens；OpenAI：prompt_tokens / completion_tokens
+        var input = IsAnthropic ? usage?["input_tokens"] : usage?["prompt_tokens"];
+        var output = IsAnthropic ? usage?["output_tokens"] : usage?["completion_tokens"];
+        return (ReadInt(input), ReadInt(output));
+    }
+
+    private static int? ReadInt(JsonNode? node) =>
+        node is JsonValue v && v.TryGetValue<int>(out var n) && n >= 0 ? n : null;
 
     private HttpRequestMessage BuildRequest(Prompt prompt)
     {

@@ -1,6 +1,8 @@
 using System.Text.Encodings.Web;
 using Microsoft.AspNetCore.Authentication;
+using MobiusGame.Api.Audit;
 using MobiusGame.Api.Auth;
+using MobiusGame.Api.Maintenance;
 using MobiusGame.Api.Billing;
 using MobiusGame.Api.Data;
 using MobiusGame.Api.Health;
@@ -56,6 +58,21 @@ builder.Services.AddAuthentication(DeviceTokenAuthenticationHandler.SchemeName)
 builder.Services.AddAuthorization();
 
 builder.Services.AddSingleton<IdempotencyStore>();
+
+// ---- 熔斷、稽核、背景清理 ----
+builder.Services.AddOptions<CircuitBreakerOptions>()
+    .Bind(builder.Configuration.GetSection(CircuitBreakerOptions.Section))
+    .Validate(o => o.FailureThreshold > 0 && o.BreakSeconds > 0, "CircuitBreaker 設定必須大於 0")
+    .ValidateOnStart();
+builder.Services.AddSingleton<CircuitBreaker>();
+builder.Services.AddSingleton<RequestLogStore>();
+builder.Services.AddOptions<MaintenanceOptions>()
+    .Bind(builder.Configuration.GetSection(MaintenanceOptions.Section))
+    .Validate(o => o.ReservationTimeoutSeconds > 0 && o.IdempotencyRetentionHours > 0, "Maintenance 設定必須大於 0")
+    .ValidateOnStart();
+builder.Services.AddSingleton<MaintenanceService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<MaintenanceService>());
+
 builder.Services.AddScoped<NarrativeService>();
 
 // 明確指定 JSON 編碼器：回應與冪等紀錄共用同一份設定，重送時內容才會一字不差。
@@ -65,7 +82,8 @@ builder.Services.AddControllers()
 builder.Services.AddProblemDetails();
 
 builder.Services.AddHealthChecks()
-    .AddCheck<PostgresHealthCheck>("postgres");
+    .AddCheck<PostgresHealthCheck>("postgres")
+    .AddCheck<UpstreamCircuitHealthCheck>("upstream-circuit");
 
 var app = builder.Build();
 

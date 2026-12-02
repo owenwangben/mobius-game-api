@@ -2,25 +2,27 @@
 
 Mobius 遊戲的 LLM 後端代理：遊戲只呼叫這支 API，AI 金鑰只存在伺服器端。
 
-> 目前進度：M2（身分與額度）。裝置註冊、token 驗證、每日額度、全站預算、冪等都已完成。
-> 尚未做：稽核 log 與熔斷（M3）。
+> 目前進度：M3（稽核與熔斷）。裝置註冊、token 驗證、每日額度、全站預算、冪等、稽核 log、熔斷、逾時圈存自動退回都已完成。
+> 下一步：M4（遊戲接上代理）。
 
 ## 架構
 
 ```
 遊戲 ──▶ mobius-api ──▶ 上游 AI（預設 fake-llm；可換成 Anthropic / OpenAI 格式的服務）
               │
-              └──▶ PostgreSQL（裝置、每日額度、全站預算、冪等紀錄）
+              └──▶ PostgreSQL（裝置、每日額度、全站預算、圈存明細、冪等紀錄、稽核 log）
 ```
 
 一次對話的流程：
 
 1. 驗證裝置 token、檢查請求格式
 2. 冪等檢查：同一個 `Idempotency-Key` 已經完成就直接回傳上次的結果
-3. **圈存**：預扣裝置 1 次、全站預算「最大可能費用」
-4. 在伺服器組提示詞 → 呼叫 AI
-5. 解析並驗證 AI 回覆（只能引用允許的事實、NPC 不能帶動作）
-6. **結算**：依 AI 回報的實際 token 數計費，圈存轉成實際使用
+3. **熔斷檢查**：上游最近連續失敗時直接回 503，不圈存、不等逾時
+4. **圈存**：預扣裝置 1 次、全站預算「最大可能費用」，寫一筆圈存明細
+5. 在伺服器組提示詞 → 呼叫 AI
+6. 解析並驗證 AI 回覆（只能引用允許的事實、NPC 不能帶動作）
+7. **結算**：依 AI 回報的實際 token 數計費，刪除圈存明細
+8. 寫一筆稽核 log（不含玩家輸入原文）
 
 任何一步失敗都會解除圈存並回傳錯誤；遊戲收到非 200 會自動改用離線對話。
 
@@ -48,6 +50,24 @@ RETURNING call_limit - used - reserved;   -- 沒有回傳任何列 = 額度不�
 | 請求被取消、未預期例外 | 不扣 | 不記 |
 
 整合測試 `Concurrent_requests_never_exceed_device_quota`：額度 3 次時同時送 10 個請求，剛好 3 個成功、7 個回 429，資料庫的已用次數是 3、圈存是 0。
+
+**圈存明細與逾時退回**：每筆圈存都在 `quota_reservations` 留一列，跟扣減放在同一個交易。程式若在結算前中斷，背景清理（每 30 秒）會把超過 120 秒的圈存退回，額度不會一直卡住。卡住的請求如果之後才完成，會刪不到明細，這時改成「只補記實際使用」，帳仍然是平的（整合測試 `Expired_reservation_is_released_and_late_settlement_still_balances`）。
+
+### 熔斷
+
+上游 AI 連續失敗 5 次（逾時、連不上、HTTP 錯誤）就熔斷 30 秒：
+
+| 狀態 | 行為 |
+|---|---|
+| 正常（Closed） | 請求照常送往上游 |
+| 熔斷（Open） | 直接回 503＋`Retry-After`，不圈存、不呼叫上游；`/health` 回報 `Degraded` |
+| 試探（Half-open） | 30 秒後只放一個請求去試；成功就恢復，失敗就再熔斷 30 秒 |
+
+AI 有回覆但內容不合規則，算「上游正常」，不計入失敗次數。熔斷狀態存在各執行個體的記憶體中。
+
+### 稽核 log
+
+每個進到對話流程的請求都寫一筆 `request_log`：結果（`ok`、`rejected`、`upstream_error`、`circuit_open`、`quota_exceeded`、`budget_exceeded`、`cancelled`、`error`）、原因、token 數、費用、耗時。**不存玩家輸入原文，只存字數**。寫入失敗只記錯誤、不影響回應；費用的權威紀錄是 `budget_daily`。
 
 ### 冪等
 
@@ -78,7 +98,7 @@ key 以「裝置＋key」為單位，不同裝置的 key 互不影響。
 | `POST api/Auth/RegisterDevice` | 不需要 | 註冊裝置、取得 token |
 | `POST api/Narrative/NpcTalk` | `Authorization: Bearer mbx_...`＋`Idempotency-Key` | 跟 NPC 對話 |
 | `POST api/Narrative/Investigate` | 同上 | 自由調查（把玩家的話轉成最多一個遊戲動作） |
-| `GET /health` | 不需要 | 健康檢查（含資料庫連線） |
+| `GET /health` | 不需要 | 健康檢查：資料庫連線＋熔斷狀態（熔斷中為 `Degraded`） |
 
 | 狀態碼 | 情況 |
 |---|---|
@@ -90,7 +110,7 @@ key 以「裝置＋key」為單位，不同裝置的 key 互不影響。
 | 422 | 同一個 `Idempotency-Key` 用在不同的請求內容 |
 | 429 | 裝置今天的額度用完（`Retry-After` 是距離下一個 UTC 午夜的秒數）；或同一個 IP 註冊太多台 |
 | 502 | 上游失敗（HTTP 錯誤、逾時、連不上）或 AI 回覆不合規則；`detail` 寫原因 |
-| 503 | 全站今天的 AI 預算用完 |
+| 503 | 全站今天的 AI 預算用完；或上游熔斷中（`Retry-After` 是距離試探的秒數） |
 
 「每日」以 UTC 日期計算（台灣時間早上 8 點換日）。範例請求見 [`src/MobiusGame.Api/MobiusGame.Api.http`](src/MobiusGame.Api/MobiusGame.Api.http)。
 
@@ -103,10 +123,12 @@ key 以「裝置＋key」為單位，不同裝置的 key 互不影響。
 
 ```powershell
 Copy-Item .env.example .env   # 再把 POSTGRES_PASSWORD、IP_HASH_SALT 改成自己的值
-docker compose up -d --build
+docker compose up -d --build --force-recreate
 ```
 
 API 啟動時會自動套用資料庫 migration（`src/MobiusGame.Api/Data/Migrations/*.sql`）。
+
+> 改過程式後重建時請加 `--force-recreate`。開發時遇過兩次：`--build` 重建了映像檔，但容器仍用舊映像檔執行（原因未查明）。可以用 `docker inspect mobius-api --format "{{.Image}}"` 和 `docker images` 比對確認。
 
 | 容器 | 本機 port | 說明 |
 |---|---|---|
@@ -182,17 +204,18 @@ dotnet test   # 需要 Docker：整合測試會用 Testcontainers 啟動一個 P
 
 | 類別 | 內容 |
 |---|---|
-| 單元測試 | 提示詞組裝、回覆解析、回覆驗證、上游呼叫（兩種格式、用量、逾時、錯誤） |
-| 整合測試（真的 PostgreSQL） | 註冊與 token、額度併發、圈存結算的每種結果、全站預算、冪等（重送、處理中、內容不同、失敗釋放） |
+| 單元測試 | 提示詞組裝、回覆解析、回覆驗證、上游呼叫（兩種格式、用量、逾時、錯誤）、熔斷器狀態轉換 |
+| 整合測試（真的 PostgreSQL） | 註冊與 token、額度併發、圈存結算的每種結果、全站預算、冪等（重送、處理中、內容不同、失敗釋放）、熔斷、稽核 log、逾時圈存退回與延遲結算、冪等紀錄清理 |
 
-整合測試每個案例使用不同的「今天」，每日額度與預算的資料彼此隔離。
+整合測試每個案例使用不同的「今天」，每日額度與預算的資料彼此隔離；時鐘可以手動往前調，用來測逾時。
 
 ## 已知限制
 
-- 程式在圈存後、結算前當掉，`reserved` 會留著，直到隔天換日；之後的 M3 會補上清理機制。
-- 冪等紀錄目前不會自動清除。
+- 熔斷狀態存在記憶體，多個執行個體各自判斷，重啟後歸零。
+- 全站預算是單一資料列，所有請求的圈存會在這一列上短暫排隊；以這個服務的流量沒有問題，流量大時可以改成分片計數。
 - 同一個 IP 的註冊上限依賴 `RemoteIpAddress`；部署在反向代理後面時，需要設定 forwarded headers（M5）。
 - 輸入 token 數在呼叫前用「字元數」估計上限；實際用量若略高於估計值，當筆仍會照實際費用記帳。
+- 冪等紀錄的重送不寫稽核 log（沒有進到對話流程）。
 
 ## 來源說明
 

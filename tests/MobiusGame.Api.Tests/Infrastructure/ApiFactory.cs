@@ -22,13 +22,15 @@ public sealed class ApiFactory : IDisposable
     public ApiFactory(PostgresFixture db, ILlmClient llm, IDictionary<string, string?>? settings = null)
     {
         Today = new DateTimeOffset(2030, 1, 1, 12, 0, 0, TimeSpan.Zero).AddDays(Interlocked.Increment(ref _dayOffset));
-        var clock = new FixedTimeProvider(Today);
+        var clock = Clock = new ManualTimeProvider(Today);
 
         _factory = new WebApplicationFactory<Program>().WithWebHostBuilder(b =>
         {
             b.UseSetting("ConnectionStrings:Default", db.ConnectionString);
             b.UseSetting("Registration:IpHashSalt", "integration-test-salt");
             b.UseSetting("Registration:MaxDevicesPerIpPerHour", "1000");
+            // 背景清理不自動跑：測試直接呼叫 MaintenanceService.RunOnceAsync，結果才可預期
+            b.UseSetting("Maintenance:IntervalSeconds", "0");
             foreach (var (k, v) in settings ?? new Dictionary<string, string?>())
             {
                 b.UseSetting(k, v);
@@ -46,6 +48,11 @@ public sealed class ApiFactory : IDisposable
 
     public DateOnly TodayDate => DateOnly.FromDateTime(Today.UtcDateTime);
 
+    /// <summary>API 看到的「現在」；可以往前調，用來測逾時。</summary>
+    public ManualTimeProvider Clock { get; }
+
+    public IServiceProvider Services => _factory.Services;
+
     public HttpClient CreateClient() => _factory.CreateClient();
 
     /// <summary>註冊一台新裝置，回傳已帶好 token 的 client。</summary>
@@ -60,11 +67,16 @@ public sealed class ApiFactory : IDisposable
     }
 
     public void Dispose() => _factory.Dispose();
+}
 
-    private sealed class FixedTimeProvider(DateTimeOffset now) : TimeProvider
-    {
-        public override DateTimeOffset GetUtcNow() => now;
-    }
+/// <summary>手動控制的時鐘。只影響 GetUtcNow（日期、逾時判斷）；耗時計算仍用真的時間。</summary>
+public sealed class ManualTimeProvider(DateTimeOffset start) : TimeProvider
+{
+    private long _offsetTicks;
+
+    public override DateTimeOffset GetUtcNow() => start.AddTicks(Interlocked.Read(ref _offsetTicks));
+
+    public void Advance(TimeSpan by) => Interlocked.Add(ref _offsetTicks, by.Ticks);
 }
 
 public static class HttpClientExtensions

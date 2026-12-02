@@ -1,0 +1,16 @@
+﻿<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>MobiusGame.Api</RootNamespace>
+    <UserSecretsId>7788464f-d81a-481f-b6e5-18aafc1c9017</UserSecretsId>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 9.x 對應 EF Core 9（M2 會加入 Npgsql.EntityFrameworkCore.PostgreSQL 9.x） -->
+    <PackageReference Include="Npgsql" Version="9.0.5" />
+  </ItemGroup>
+
+</Project>

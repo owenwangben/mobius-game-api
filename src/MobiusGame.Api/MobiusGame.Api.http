@@ -1,0 +1,75 @@
+### Mobius Game API — 手動測試（Visual Studio / VS Code REST Client 可直接執行）
+### Docker 跑整套時用 8080；本機 F5 時改成 http://localhost:5080
+@host = http://localhost:8080
+
+### 健康檢查
+GET {{host}}/health
+
+### NPC 對話（正常）→ 200
+POST {{host}}/api/Narrative/NpcTalk
+Content-Type: application/json
+
+{
+  "playerSays": "你昨晚 23:17 在哪？",
+  "npc": { "id": "guard", "name": "吳警衛", "role": "夜班警衛", "background": "在這個車站值夜班十年。", "personality": ["謹慎", "不愛多話"] },
+  "allowedClaims": [
+    { "factId": "F_GUARD_ROUTE", "stance": "lie", "say": "我整晚都在崗位上。", "alreadySaid": false }
+  ],
+  "secondsRemaining": 142
+}
+
+### NPC 對話：AI 引用不允許的事實 → 502
+POST {{host}}/api/Narrative/NpcTalk
+Content-Type: application/json
+
+{
+  "playerSays": "你昨晚在哪？[fake:badfact]",
+  "npc": { "id": "guard", "name": "吳警衛", "role": "夜班警衛", "background": "", "personality": [] },
+  "allowedClaims": [
+    { "factId": "F_GUARD_ROUTE", "stance": "truth", "say": "我在巡邏。", "alreadySaid": false }
+  ],
+  "secondsRemaining": 142
+}
+
+### NPC 對話：AI 回覆被 ```json 包起來 → 仍可解析，200
+POST {{host}}/api/Narrative/NpcTalk
+Content-Type: application/json
+
+{
+  "playerSays": "你好[fake:fenced]",
+  "npc": { "id": "guard", "name": "吳警衛", "role": "夜班警衛", "background": "", "personality": [] },
+  "allowedClaims": [
+    { "factId": "F_GUARD_ROUTE", "stance": "truth", "say": "我在巡邏。", "alreadySaid": false }
+  ],
+  "secondsRemaining": 142
+}
+
+### NPC 對話：缺少必要欄位 → 400
+POST {{host}}/api/Narrative/NpcTalk
+Content-Type: application/json
+
+{
+  "playerSays": "",
+  "allowedClaims": []
+}
+
+### 自由調查：問位置 → 200，intents 有 locate
+POST {{host}}/api/Narrative/Investigate
+Content-Type: application/json
+
+{
+  "playerSays": "帳本在哪？",
+  "zone": "office",
+  "nearby": [ { "id": "ledger", "label": "帳本", "available": true } ],
+  "discovered": [],
+  "secondsRemaining": 120
+}
+
+### 自由調查：上游錯誤 → 502
+POST {{host}}/api/Narrative/Investigate
+Content-Type: application/json
+
+{
+  "playerSays": "拉警報[fake:err500]",
+  "secondsRemaining": 120
+}

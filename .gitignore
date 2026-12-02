@@ -1,0 +1,13 @@
+# 機敏設定
+.env
+
+# .NET
+bin/
+obj/
+*.user
+.vs/
+TestResults/
+
+# IDE
+.idea/
+.vscode/

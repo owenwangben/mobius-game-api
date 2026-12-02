@@ -1,0 +1,45 @@
+services:
+  db:
+    image: postgres:17
+    container_name: mobius-db
+    environment:
+      POSTGRES_DB: mobius
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?請先複製 .env.example 為 .env 並設定 POSTGRES_PASSWORD}
+    ports:
+      - "5432:5432"
+    volumes:
+      - mobius-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d mobius"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # 假的 AI 服務：預設上游，不需要金鑰
+  fake-llm:
+    build: ./fake-llm
+    container_name: mobius-fake-llm
+    ports:
+      - "8081:8080"
+
+  api:
+    build: .
+    container_name: mobius-api
+    environment:
+      ConnectionStrings__Default: "Host=db;Port=5432;Database=mobius;Username=postgres;Password=${POSTGRES_PASSWORD}"
+      # 換成真的 AI 服務：在 .env 設定 UPSTREAM_*（見 .env.example）
+      Upstream__Format: ${UPSTREAM_FORMAT:-anthropic}
+      Upstream__Url: ${UPSTREAM_URL:-http://fake-llm:8080/v1/messages}
+      Upstream__Model: ${UPSTREAM_MODEL:-fake}
+      Upstream__Key: ${UPSTREAM_KEY:-}
+    ports:
+      - "8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+      fake-llm:
+        condition: service_started
+
+volumes:
+  mobius-db-data:

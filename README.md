@@ -4,7 +4,7 @@ Mobius 遊戲的 LLM 後端代理：遊戲只呼叫這支 API，AI 金鑰只存�
 
 > 目前進度：M4（遊戲接上代理）。裝置註冊、token 驗證、每日額度、全站預算、冪等、稽核 log、熔斷、逾時圈存自動退回都已完成；
 > Mobius 遊戲端的 `ProxyNarrative` 已接上這支 API（遊戲 repo 的 `docs/14-backend-proxy.md`）。
-> 下一步：M5（真的 AI＋部署）。
+> M5（真的 AI）：只在本機執行、不部署雲端；上游接 Groq 免費額度，已實測可用。
 
 ## 架構
 
@@ -186,6 +186,28 @@ UPSTREAM_URL=https://api.anthropic.com/v1/messages
 UPSTREAM_MODEL=claude-haiku-5-5
 UPSTREAM_KEY=<你的金鑰>
 ```
+
+金鑰直接接在等號後面，不要加 `< >`、引號或空白。
+
+**Groq 免費額度**（OpenAI 格式，範例見 `.env.example`）2026-12-03 實測：`openai/gpt-oss-120b`，回應約 0.8～1.6 秒，JsonMode 不必開。NPC 會照設定說謊、不知道的事回「不知道」、提示注入被拒絕。`Pricing` 仍是示範單價，`budget_daily` 記的是估算值，不是 Groq 的實際收費。
+
+上游回錯誤時，api 的 log 會寫出原因，例如 `Upstream returned HTTP 401: Invalid API Key`；這些內容只寫在伺服器，不回傳給遊戲。
+
+### 防毒軟體或公司網路攔截 HTTPS 時
+
+症狀：上游一律 502 `upstream unreachable`，api 的 log 有
+`The remote certificate is invalid because of errors in the certificate chain: UntrustedRoot`。
+
+原因：防毒軟體（例如 Kaspersky）或公司 proxy 用自己的根憑證重新簽發網站憑證；Windows 信任它，容器不信任。
+
+處理：
+
+```powershell
+.\scripts\trust-local-ca.ps1                       # 預設找主旨含 Kaspersky 的根憑證；其他請加 -SubjectLike "名稱"
+docker compose up -d --force-recreate api
+```
+
+腳本會產生 `certs/local/ca-bundle.crt`（映像檔內建 CA＋這張根憑證，只有公開憑證）與 `docker-compose.override.yml`，兩者都只屬於這台電腦、不進 git。要還原就刪掉這兩個檔案再重建 api。
 
 ## 本機 F5 執行（只用 Docker 跑資料庫與 fake-llm）
 

@@ -33,7 +33,10 @@ services:
       Upstream__Url: ${UPSTREAM_URL:-http://fake-llm:8080/v1/messages}
       Upstream__Model: ${UPSTREAM_MODEL:-fake}
       Upstream__Key: ${UPSTREAM_KEY:-}
+      # OpenAI 格式時要求模型只回 JSON（response_format），Groq 等服務適用
+      Upstream__JsonMode: ${UPSTREAM_JSON_MODE:-false}
       Registration__IpHashSalt: ${IP_HASH_SALT:?請在 .env 設定 IP_HASH_SALT（至少 16 個字元）}
+      Registration__MaxDevicesPerIpPerHour: ${REGISTRATION_MAX_PER_IP_HOUR:-5}
       Quota__DeviceDailyCalls: ${QUOTA_DEVICE_DAILY_CALLS:-30}
       Quota__BudgetDailyUsd: ${QUOTA_BUDGET_DAILY_USD:-1.00}
     ports:

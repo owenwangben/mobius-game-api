@@ -32,6 +32,8 @@ public sealed class LlmClient(HttpClient http, IOptions<LlmOptions> options, ILo
         }
         catch (HttpRequestException ex)
         {
+            // 底層原因（DNS、TLS 憑證、連線被拒）只寫進伺服器 log，不回傳給遊戲
+            logger.LogWarning("Upstream unreachable: {Error} {Inner}", ex.Message, ex.InnerException?.Message);
             throw new UpstreamException("upstream unreachable", ex);
         }
 
@@ -39,7 +41,9 @@ public sealed class LlmClient(HttpClient http, IOptions<LlmOptions> options, ILo
         {
             if (!response.IsSuccessStatusCode)
             {
-                logger.LogWarning("Upstream returned HTTP {Status}", (int)response.StatusCode);
+                // 上游的錯誤說明（例如金鑰無效、模型名稱錯誤）只寫進伺服器 log，不回傳給遊戲
+                logger.LogWarning("Upstream returned HTTP {Status}: {Message}",
+                    (int)response.StatusCode, await ReadErrorMessageAsync(response));
                 throw new UpstreamException($"upstream HTTP {(int)response.StatusCode}");
             }
 
@@ -70,6 +74,21 @@ public sealed class LlmClient(HttpClient http, IOptions<LlmOptions> options, ILo
 
     private static int? ReadInt(JsonNode? node) =>
         node is JsonValue v && v.TryGetValue<int>(out var n) && n >= 0 ? n : null;
+
+    /// <summary>取出上游錯誤回應的 error.message（兩種格式都是這個位置），最多 160 字。</summary>
+    private static async Task<string> ReadErrorMessageAsync(HttpResponseMessage response)
+    {
+        try
+        {
+            var text = await response.Content.ReadAsStringAsync();
+            var message = JsonNode.Parse(text)?["error"]?["message"]?.GetValue<string>() ?? text;
+            return message.Length <= 160 ? message : message[..160];
+        }
+        catch (Exception)
+        {
+            return "(unreadable error body)";
+        }
+    }
 
     private HttpRequestMessage BuildRequest(Prompt prompt)
     {

@@ -1,6 +1,10 @@
 # 機敏設定
 .env
 
+# 只屬於這台電腦的設定（scripts/trust-local-ca.ps1 產生）
+docker-compose.override.yml
+certs/local/
+
 # .NET
 bin/
 obj/

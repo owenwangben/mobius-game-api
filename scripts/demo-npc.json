@@ -1,0 +1,8 @@
+{
+  "playerSays": "你昨晚在哪？",
+  "npc": { "id": "guard", "name": "吳警衛", "role": "夜班警衛", "background": "", "personality": [] },
+  "allowedClaims": [
+    { "factId": "F_GUARD_ROUTE", "stance": "lie", "say": "我整晚都在崗位上。", "alreadySaid": false }
+  ],
+  "secondsRemaining": 120
+}

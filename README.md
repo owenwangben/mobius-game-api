@@ -81,6 +81,19 @@ Invoke-WebRequest -Method Post http://localhost:8080/api/Narrative/NpcTalk `
 
 `.env.example` 的密碼與鹽是示範值，只在本機試用時可以不改。
 
+### 不用原始碼：直接用 Docker Hub 映像檔
+
+映像檔放在 Docker Hub：[`owen532/mobius-game-api`](https://hub.docker.com/r/owen532/mobius-game-api)、[`owen532/mobius-fake-llm`](https://hub.docker.com/r/owen532/mobius-fake-llm)。只要 [`deploy/`](deploy/) 裡的兩個檔案：
+
+```powershell
+# 把 deploy/docker-compose.yml 和 deploy/.env.example 放進同一個資料夾，在那個資料夾執行
+Copy-Item .env.example .env      # 改掉 POSTGRES_PASSWORD 和 IP_HASH_SALT
+docker compose up -d
+Invoke-RestMethod http://localhost:8080/health
+```
+
+和上面的差別：映像檔用下載的，不在本機建置；資料庫和 fake-llm 不對外開埠，只開 api 的 8080。要接真的 AI，一樣在 `.env` 設定 `UPSTREAM_*`，金鑰用自己的。
+
 ## API
 
 路由採 `api/[controller]/[action]`，業務 API 一律 `POST`。

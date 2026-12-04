@@ -1,0 +1,57 @@
+# 不需要原始碼：直接使用 Docker Hub 上的映像檔
+#
+#   1. 把這個檔案和 .env.example 放進同一個資料夾
+#   2. Copy-Item .env.example .env，填入自己的值
+#   3. docker compose up -d
+#   4. 瀏覽 http://localhost:8080/health，回傳 Healthy 即可使用
+#
+# 和 repo 根目錄的 docker-compose.yml 的差別：
+#   - api、fake-llm 用 image: 下載現成映像檔，不用 build:
+#   - 資料庫與 fake-llm 不對外開埠，只有 api 開 8080，避免和本機已有的 PostgreSQL 衝突
+#   - 不指定 container_name，同一台電腦可以和開發用的那套並存（但 8080 埠只能一套在用）
+
+name: mobius
+
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: mobius
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?請先複製 .env.example 為 .env 並設定 POSTGRES_PASSWORD}
+    volumes:
+      - mobius-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d mobius"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # 假的 AI 服務：預設上游，不需要金鑰
+  fake-llm:
+    image: owen532/mobius-fake-llm:1.0
+
+  api:
+    image: owen532/mobius-game-api:1.0
+    environment:
+      ConnectionStrings__Default: "Host=db;Port=5432;Database=mobius;Username=postgres;Password=${POSTGRES_PASSWORD}"
+      # 換成真的 AI 服務：在 .env 設定 UPSTREAM_*（見 .env.example）
+      Upstream__Format: ${UPSTREAM_FORMAT:-anthropic}
+      Upstream__Url: ${UPSTREAM_URL:-http://fake-llm:8080/v1/messages}
+      Upstream__Model: ${UPSTREAM_MODEL:-fake}
+      Upstream__Key: ${UPSTREAM_KEY:-}
+      Upstream__JsonMode: ${UPSTREAM_JSON_MODE:-false}
+      Registration__IpHashSalt: ${IP_HASH_SALT:?請在 .env 設定 IP_HASH_SALT（至少 16 個字元）}
+      Registration__MaxDevicesPerIpPerHour: ${REGISTRATION_MAX_PER_IP_HOUR:-5}
+      Quota__DeviceDailyCalls: ${QUOTA_DEVICE_DAILY_CALLS:-30}
+      Quota__BudgetDailyUsd: ${QUOTA_BUDGET_DAILY_USD:-1.00}
+    ports:
+      - "8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+      fake-llm:
+        condition: service_started
+
+volumes:
+  mobius-db-data:

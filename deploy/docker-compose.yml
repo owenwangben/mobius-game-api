@@ -32,7 +32,7 @@ services:
     image: owen532/mobius-fake-llm:1.0
 
   api:
-    image: owen532/mobius-game-api:1.0
+    image: owen532/mobius-game-api:1.1
     environment:
       ConnectionStrings__Default: "Host=db;Port=5432;Database=mobius;Username=postgres;Password=${POSTGRES_PASSWORD}"
       # 換成真的 AI 服務：在 .env 設定 UPSTREAM_*（見 .env.example）
@@ -45,6 +45,8 @@ services:
       Registration__MaxDevicesPerIpPerHour: ${REGISTRATION_MAX_PER_IP_HOUR:-5}
       Quota__DeviceDailyCalls: ${QUOTA_DEVICE_DAILY_CALLS:-30}
       Quota__BudgetDailyUsd: ${QUOTA_BUDGET_DAILY_USD:-1.00}
+      # 放在反向代理後面時才設定（見 .env.example 的 TRUSTED_PROXY_NETWORKS）
+      ReverseProxy__TrustedNetworks: ${TRUSTED_PROXY_NETWORKS:-}
     ports:
       - "8080:8080"
     depends_on:

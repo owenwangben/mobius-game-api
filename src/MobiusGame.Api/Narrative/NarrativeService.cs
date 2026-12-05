@@ -119,11 +119,13 @@ public sealed class NarrativeService(
             var settled = false;
             try
             {
-                // 3. 呼叫 AI
+                // 3. 呼叫 AI。不傳入請求的取消訊號：玩家中途斷線時，上游可能已經開始產生內容、開始計費，
+                //    中斷呼叫只會讓這筆費用沒記到帳。所以照樣等它完成（仍受 Upstream:TimeoutSeconds 限制），
+                //    照實結算，回應寫進冪等紀錄；玩家用同一個 key 重送時直接拿到結果，不會再付一次錢。
                 LlmCompletion completion;
                 try
                 {
-                    completion = await llm.CompleteAsync(prompt, ct);
+                    completion = await llm.CompleteAsync(prompt, CancellationToken.None);
                 }
                 catch (UpstreamException ex)
                 {

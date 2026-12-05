@@ -113,12 +113,13 @@ Invoke-RestMethod http://localhost:8080/health
 dotnet test     # 需要 .NET 9 SDK 與 Docker（整合測試用 Testcontainers 起一個真的 PostgreSQL）
 ```
 
-74 個測試。併發與交易的行為用記憶體資料庫測不出來，所以整合測試都接真的 PostgreSQL。幾個關鍵案例：
+79 個測試。併發與交易的行為用記憶體資料庫測不出來，所以整合測試都接真的 PostgreSQL。幾個關鍵案例：
 
 - `Concurrent_requests_never_exceed_device_quota`：額度只剩 3 次時同時送 10 個請求，剛好 3 個成功、7 個回 429，資料庫的已用次數是 3、圈存是 0。
 - `Expired_reservation_is_released_and_late_settlement_still_balances`：請求卡在 AI 呼叫時被背景清理退回圈存，之後請求完成，帳仍然平。
 - `Circuit_opens_after_consecutive_upstream_failures`：上游連續失敗 3 次後，第 4 個請求直接回 503，沒有再呼叫上游。
 - `Retry_with_same_key_replays_response_without_charging_again`：同一個 key 送兩次，AI 只被呼叫一次。
+- `Client_disconnect_during_upstream_call_still_settles_and_replays`：玩家等 AI 時斷線，AI 呼叫照樣完成並記帳；同一個 key 重送直接拿到結果，AI 只被呼叫一次。
 
 遊戲端另有 Godot 的 headless 測試，經過這支代理連到 `fake-llm` 時 411 項全過（遊戲 repo 的 `docs/14-backend-proxy.md`）。
 

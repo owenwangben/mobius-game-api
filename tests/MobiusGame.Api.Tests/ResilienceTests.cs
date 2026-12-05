@@ -128,6 +128,62 @@ public class ResilienceTests(PostgresFixture db)
         Assert.Equal(0L, await db.ScalarAsync<long>("SELECT count(*) FROM quota_reservations WHERE device_id = @d", ("d", deviceId)));
     }
 
+    /// <summary>
+    /// 玩家等 AI 等到一半斷線（關遊戲、切網路）：上游可能已經開始計費，所以呼叫照樣跑完、照實結算；
+    /// 回應記進冪等紀錄，同一個 key 重送時直接拿到結果，不會再呼叫一次 AI、再付一次錢。
+    /// </summary>
+    [Fact]
+    public async Task Client_disconnect_during_upstream_call_still_settles_and_replays()
+    {
+        var llm = new StubLlm(OkReply, inputTokens: 100, outputTokens: 50) { Delay = TimeSpan.FromSeconds(1) };
+        using var api = new ApiFactory(db, llm);
+        var (client, deviceId) = await api.CreateDeviceClientAsync();
+        var rq = TestData.NpcRq("F_A");
+
+        using var disconnect = new CancellationTokenSource();
+        var first = client.PostIdempotentAsync(NpcUrl, rq, key: "drop-1", ct: disconnect.Token);
+        await llm.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await disconnect.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+
+        // 伺服器端仍在處理：等它寫完冪等紀錄
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (await db.ScalarAsync<string?>(
+                   "SELECT status FROM idempotency_keys WHERE device_id = @d AND idem_key = 'drop-1'", ("d", deviceId)) != "completed")
+        {
+            Assert.True(DateTime.UtcNow < deadline, "server did not finish the abandoned request");
+            await Task.Delay(50);
+        }
+
+        Assert.Equal((1, 0), await db.DeviceQuotaAsync(deviceId, api.TodayDate));
+        Assert.Equal((0.00035m, 0m), await db.BudgetAsync(api.TodayDate));
+        Assert.Equal(["ok"], await LogResults(deviceId));
+
+        var retry = await client.PostIdempotentAsync(NpcUrl, rq, key: "drop-1");
+        Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
+        Assert.True(retry.Headers.Contains("Idempotent-Replayed"));
+        Assert.Equal(1, llm.Calls);
+    }
+
+    /// <summary>
+    /// 圈存時限必須明顯長於上游逾時：否則還在等 AI 的正常請求，圈存就會被背景清理退回，
+    /// 之後的結算只能補記，全站預算可能被超過。設定錯了直接不讓程式啟動。
+    /// </summary>
+    [Fact]
+    public void Startup_fails_when_reservation_timeout_is_not_longer_than_upstream_timeout()
+    {
+        using var api = new ApiFactory(db, new StubLlm(OkReply), new Dictionary<string, string?>
+        {
+            ["Upstream:TimeoutSeconds"] = "120",
+            ["Maintenance:ReservationTimeoutSeconds"] = "120",
+        });
+
+        var ex = Record.Exception(() => api.CreateClient());
+
+        Assert.NotNull(ex);
+        Assert.Contains("ReservationTimeoutSeconds", ex.ToString());
+    }
+
     [Fact]
     public async Task Old_idempotency_records_are_cleaned_up()
     {

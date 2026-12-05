@@ -39,6 +39,8 @@ services:
       Registration__MaxDevicesPerIpPerHour: ${REGISTRATION_MAX_PER_IP_HOUR:-5}
       Quota__DeviceDailyCalls: ${QUOTA_DEVICE_DAILY_CALLS:-30}
       Quota__BudgetDailyUsd: ${QUOTA_BUDGET_DAILY_USD:-1.00}
+      # 放在反向代理後面時才設定（見 .env.example 的 TRUSTED_PROXY_NETWORKS）
+      ReverseProxy__TrustedNetworks: ${TRUSTED_PROXY_NETWORKS:-}
     ports:
       - "8080:8080"
     depends_on:

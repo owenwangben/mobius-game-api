@@ -17,7 +17,8 @@ public sealed class QuotaService(
     NpgsqlDataSource db,
     IOptions<QuotaOptions> quota,
     IOptions<PricingOptions> pricing,
-    TimeProvider clock)
+    TimeProvider clock,
+    ILogger<QuotaService> logger)
 {
     public PricingOptions Pricing => pricing.Value;
 
@@ -135,7 +136,12 @@ public sealed class QuotaService(
         }
         else
         {
-            // 圈存已被退回：裝置次數只在不會超過上限時才補扣（不能違反 CHECK）；費用一定照實記帳
+            // 圈存已被退回：裝置次數只在不會超過上限時才補扣（不能違反 CHECK）；費用一定照實記帳。
+            // 錢已經花掉了，帳要記真的；所以這裡不檢查預算上限，全站預算可能因此略為超過。
+            // 啟動時已檢查圈存時限比上游逾時長，正常情況不會走到這裡，走到就代表程式曾經卡住，要留下紀錄。
+            logger.LogWarning(
+                "Late settlement: reservation {ReservationId} had expired; recorded {CostUsd} USD without a reservation",
+                r.Id, actual);
             await Exec(conn, tx, ct,
                 """
                 UPDATE device_quota_daily SET used = used + @c

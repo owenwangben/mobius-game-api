@@ -1,5 +1,6 @@
 using System.Text.Encodings.Web;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.Extensions.Options;
 using MobiusGame.Api.Audit;
 using MobiusGame.Api.Auth;
 using MobiusGame.Api.Maintenance;
@@ -8,6 +9,7 @@ using MobiusGame.Api.Data;
 using MobiusGame.Api.Health;
 using MobiusGame.Api.Idempotency;
 using MobiusGame.Api.Narrative;
+using MobiusGame.Api.ReverseProxy;
 using MobiusGame.Api.Upstream;
 using Npgsql;
 
@@ -69,6 +71,11 @@ builder.Services.AddSingleton<RequestLogStore>();
 builder.Services.AddOptions<MaintenanceOptions>()
     .Bind(builder.Configuration.GetSection(MaintenanceOptions.Section))
     .Validate(o => o.ReservationTimeoutSeconds > 0 && o.IdempotencyRetentionHours > 0, "Maintenance 設定必須大於 0")
+    // 圈存時限要比上游逾時多留 30 秒（資料庫操作、排程延遲）：正常進行中的請求，圈存不能先被背景清理退回，
+    // 否則結算時只能補記，全站預算可能被超過
+    .Validate<IOptions<LlmOptions>>(
+        (o, llm) => o.ReservationTimeoutSeconds >= llm.Value.TimeoutSeconds + 30,
+        "Maintenance:ReservationTimeoutSeconds 必須至少比 Upstream:TimeoutSeconds 多 30 秒")
     .ValidateOnStart();
 builder.Services.AddSingleton<MaintenanceService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<MaintenanceService>());
@@ -89,6 +96,9 @@ var app = builder.Build();
 
 // 啟動時套用資料庫 migration（多個執行個體同時啟動也安全，見 DbMigrator）
 await app.Services.GetRequiredService<DbMigrator>().MigrateAsync();
+
+// 放在反向代理後面時取得玩家的真實 IP（沒設定 ReverseProxy:TrustedNetworks 就不啟用）
+app.UseTrustedForwardedHeaders();
 
 app.UseAuthentication();
 app.UseAuthorization();

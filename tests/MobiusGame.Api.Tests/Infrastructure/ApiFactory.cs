@@ -1,4 +1,6 @@
+using System.Net;
 using System.Net.Http.Headers;
+using Microsoft.AspNetCore.Builder;
 using System.Net.Http.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -19,7 +21,10 @@ public sealed class ApiFactory : IDisposable
 
     private readonly WebApplicationFactory<Program> _factory;
 
-    public ApiFactory(PostgresFixture db, ILlmClient llm, IDictionary<string, string?>? settings = null)
+    /// <param name="remoteIp">
+    /// TestServer 預設沒有連線來源 IP；給了就當作「直接連進來的那一方」（例如反向代理）的位址。
+    /// </param>
+    public ApiFactory(PostgresFixture db, ILlmClient llm, IDictionary<string, string?>? settings = null, string? remoteIp = null)
     {
         Today = new DateTimeOffset(2030, 1, 1, 12, 0, 0, TimeSpan.Zero).AddDays(Interlocked.Increment(ref _dayOffset));
         var clock = Clock = new ManualTimeProvider(Today);
@@ -40,6 +45,10 @@ public sealed class ApiFactory : IDisposable
             {
                 s.AddSingleton(llm);
                 s.AddSingleton<TimeProvider>(clock);
+                if (remoteIp is not null)
+                {
+                    s.AddSingleton<IStartupFilter>(new RemoteIpStartupFilter(IPAddress.Parse(remoteIp)));
+                }
             });
         });
     }
@@ -69,6 +78,20 @@ public sealed class ApiFactory : IDisposable
     public void Dispose() => _factory.Dispose();
 }
 
+/// <summary>在整條 pipeline 最前面設定連線來源 IP，模擬請求經過反向代理進來。</summary>
+internal sealed class RemoteIpStartupFilter(IPAddress remoteIp) : IStartupFilter
+{
+    public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+    {
+        app.Use((ctx, nextMiddleware) =>
+        {
+            ctx.Connection.RemoteIpAddress = remoteIp;
+            return nextMiddleware(ctx);
+        });
+        next(app);
+    };
+}
+
 /// <summary>手動控制的時鐘。只影響 GetUtcNow（日期、逾時判斷）；耗時計算仍用真的時間。</summary>
 public sealed class ManualTimeProvider(DateTimeOffset start) : TimeProvider
 {
@@ -82,10 +105,11 @@ public sealed class ManualTimeProvider(DateTimeOffset start) : TimeProvider
 public static class HttpClientExtensions
 {
     /// <summary>送出帶 Idempotency-Key 的 POST；key 不給就產生新的。</summary>
-    public static Task<HttpResponseMessage> PostIdempotentAsync<T>(this HttpClient client, string url, T body, string? key = null)
+    public static Task<HttpResponseMessage> PostIdempotentAsync<T>(
+        this HttpClient client, string url, T body, string? key = null, CancellationToken ct = default)
     {
         var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = JsonContent.Create(body) };
         request.Headers.Add("Idempotency-Key", key ?? Guid.NewGuid().ToString());
-        return client.SendAsync(request);
+        return client.SendAsync(request, ct);
     }
 }
